@@ -5,10 +5,14 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.EnvironmentalReverb
 import android.media.audiofx.Equalizer
 import android.media.audiofx.Virtualizer
 import android.os.Build
@@ -31,14 +35,17 @@ class JM21AtmosService : Service() {
         var statusMessage = "Inactive"
         var currentMode = "Sony360"
         var tubeWarmthOn = true
-        var customWidth = 650
-        var customBass = 500
+        var customWidth = 750
+        var customBass = 550
+        var activeAudioSessionId = 0
     }
 
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var equalizer: Equalizer? = null
     private var virtualizer: Virtualizer? = null
     private var bassBoost: BassBoost? = null
+    private var cinemaReverb: EnvironmentalReverb? = null
+    private var boundSessionId = -1
     private var wakeLock: PowerManager.WakeLock? = null
 
     private val keepAliveHandler = Handler(Looper.getMainLooper())
@@ -51,11 +58,41 @@ class JM21AtmosService : Service() {
         }
     }
 
+    private val sessionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val sessionId = intent?.getIntExtra(AudioEffect.EXTRA_AUDIO_SESSION, 0) ?: 0
+            when (intent?.action) {
+                AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    if (sessionId > 0) {
+                        activeAudioSessionId = sessionId
+                        if (isRunning) applyJm21Dsp()
+                    }
+                }
+                AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
+                    if (sessionId == activeAudioSessionId) {
+                        activeAudioSessionId = 0
+                        if (isRunning) applyJm21Dsp()
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JM21CinemaDSP::DspWakeLock")
+
+        val filter = IntentFilter().apply {
+            addAction(AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION)
+            addAction(AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(sessionReceiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(sessionReceiver, filter)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -76,6 +113,7 @@ class JM21AtmosService : Service() {
         if (wakeLock?.isHeld == false) {
             try { wakeLock?.acquire() } catch (_: Throwable) {}
         }
+
         isRunning = true
         applyJm21Dsp()
         keepAliveHandler.removeCallbacks(keepAliveRunnable)
@@ -84,31 +122,39 @@ class JM21AtmosService : Service() {
     }
 
     private fun applyJm21Dsp() {
+        val targetSession = activeAudioSessionId
+        if (boundSessionId != targetSession) {
+            releaseAll()
+            boundSessionId = targetSession
+        }
+
+        // Clean 10-band studio tuning: deep sub-bass punch, scooped boxiness (250-500Hz), crisp vocal & air clarity
         val bandCutoffs = floatArrayOf(32f, 64f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f)
-        val bassTrim = (customBass - 500) / 500f * 3.5f
+        val bassTrim = ((customBass - 500) / 500f) * 5.0f
 
         val gains10 = when (currentMode) {
-            "Sony360" -> floatArrayOf(2.8f + bassTrim, 2.2f + bassTrim, 0.5f, -2.2f, -1.0f, 0.5f, 1.8f, 3.0f, 3.8f, 4.2f)
-            "DTSX"    -> floatArrayOf(4.2f + bassTrim, 3.5f + bassTrim, 1.0f, -1.8f, -0.8f, 0.4f, 1.5f, 2.8f, 3.4f, 3.6f)
-            "Tube"    -> floatArrayOf(2.2f + bassTrim, 2.6f + bassTrim, 2.4f, 1.8f, 1.0f, 0.3f, -0.4f, -1.2f, -2.0f, -2.8f)
-            "IMAX"    -> floatArrayOf(5.8f + bassTrim, 4.8f + bassTrim, 1.5f, -1.5f, -0.8f, 0.2f, 1.2f, 2.2f, 2.8f, 3.0f)
-            else      -> floatArrayOf(2.8f + bassTrim, 2.2f + bassTrim, 0.5f, -2.2f, -1.0f, 0.5f, 1.8f, 3.0f, 3.8f, 4.2f)
+            "Sony360" -> floatArrayOf(4.2f + bassTrim, 3.0f + bassTrim, -0.4f, -2.8f, -1.4f, 0.6f, 2.4f, 3.8f, 4.8f, 5.4f)
+            "DTSX"    -> floatArrayOf(5.6f + bassTrim, 4.2f + bassTrim, 0.2f, -2.6f, -1.2f, 0.5f, 2.2f, 3.6f, 4.4f, 4.8f)
+            "Tube"    -> floatArrayOf(3.4f + bassTrim, 3.2f + bassTrim, 2.0f, 1.2f, 0.6f, 0.4f, -0.3f, -1.0f, -1.8f, -2.4f)
+            "IMAX"    -> floatArrayOf(7.5f + bassTrim, 5.8f + bassTrim, 0.6f, -2.4f, -1.2f, 0.4f, 2.0f, 3.2f, 4.2f, 4.6f)
+            else      -> floatArrayOf(4.2f + bassTrim, 3.0f + bassTrim, -0.4f, -2.8f, -1.4f, 0.6f, 2.4f, 3.8f, 4.8f, 5.4f)
         }
 
         if (tubeWarmthOn && currentMode != "Tube") {
-            gains10[1] += 0.9f
-            gains10[2] += 1.2f
-            gains10[3] += 0.8f
-            gains10[8] -= 0.7f
-            gains10[9] -= 1.1f
+            gains10[1] += 1.0f
+            gains10[2] += 1.1f
+            gains10[3] += 0.5f
+            gains10[8] -= 0.6f
+            gains10[9] -= 0.9f
         }
 
         var dpOk = false
         var eqOk = false
         var virtOk = false
         var bassOk = false
+        var roomOk = false
 
-        // 1. Android 13 Studio 10-Band DynamicsProcessing + Limiter on Session 0
+        // 1. Android 13 Studio 10-Band DynamicsProcessing with -5.5 dB Clean Headroom
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 if (dynamicsProcessing == null) {
@@ -120,10 +166,13 @@ class JM21AtmosService : Service() {
                         true, 10,
                         true
                     ).build()
-                    dynamicsProcessing = DynamicsProcessing(0, 0, config)
+                    dynamicsProcessing = DynamicsProcessing(100, targetSession, config)
                 }
                 val dp = dynamicsProcessing!!
                 if (!dp.enabled) dp.enabled = true
+
+                // Headroom trim prevents limiter squashing so sub-bass and spatial peaks sound clean & punchy
+                dp.setInputGainAllChannelsTo(-5.5f)
 
                 val postEq = DynamicsProcessing.Eq(true, true, 10)
                 for (i in 0 until 10) {
@@ -132,9 +181,9 @@ class JM21AtmosService : Service() {
                 }
                 dp.setPostEqAllChannelsTo(postEq)
 
+                // Transparent mastering limiter (fast attack, smooth 120ms release, -0.3 dB ceiling)
                 val limiter = DynamicsProcessing.Limiter(
-                    true, true, 0,
-                    1.0f, 60.0f, 4.0f, -1.0f, 0.0f
+                    true, true, 0, 2.0f, 120.0f, 3.0f, -0.3f, 1.5f
                 )
                 dp.setLimiterAllChannelsTo(limiter)
                 dpOk = true
@@ -144,10 +193,10 @@ class JM21AtmosService : Service() {
             }
         }
 
-        // 2. Fallback 5-Band Equalizer if DynamicsProcessing isn't exposed by HAL
+        // 2. Fallback 5-Band Equalizer if DynamicsProcessing isn't exposed
         if (!dpOk) {
             try {
-                if (equalizer == null) equalizer = Equalizer(0, 0)
+                if (equalizer == null) equalizer = Equalizer(100, targetSession)
                 val eq = equalizer!!
                 if (!eq.enabled) eq.enabled = true
                 val bands = eq.numberOfBands.toInt()
@@ -166,13 +215,13 @@ class JM21AtmosService : Service() {
             }
         }
 
-        // 3. 360 Spatial Stage Virtualizer
+        // 3. Full-Range 360 Spatial Stage Virtualizer (0..1000)
         try {
-            if (virtualizer == null) virtualizer = Virtualizer(0, 0)
+            if (virtualizer == null) virtualizer = Virtualizer(100, targetSession)
             val virt = virtualizer!!
             if (!virt.enabled) virt.enabled = true
             if (virt.strengthSupported) {
-                val w = ((customWidth / 1000f) * 850f).toInt().coerceIn(0, 850).toShort()
+                val w = customWidth.coerceIn(0, 1000).toShort()
                 virt.setStrength(w)
             }
             virtOk = true
@@ -181,13 +230,39 @@ class JM21AtmosService : Service() {
             virtualizer = null
         }
 
-        // 4. Hardware BassBoost
+        // 4. Clean Cinema Early-Reflection Stage (Zero Muddy Tail)
         try {
-            if (bassBoost == null) bassBoost = BassBoost(0, 0)
+            if (cinemaReverb == null) cinemaReverb = EnvironmentalReverb(100, targetSession)
+            val rev = cinemaReverb!!
+            val widthRatio = (customWidth.coerceIn(0, 1000) / 1000f)
+            if (widthRatio > 0.05f) {
+                rev.roomLevel = (-1600 + (widthRatio * 600f)).toInt().toShort() // -16 dB to -10 dB subtle air
+                rev.roomHFLevel = -400 // Keep high-frequency air crisp
+                rev.decayTime = 220 // Short 220ms studio/theater early reflection (no echo/mud)
+                rev.decayHFRatio = 650
+                rev.reflectionsLevel = (-1400 + (widthRatio * 500f)).toInt().toShort()
+                rev.reflectionsDelay = 12 // 12ms psychoacoustic width delay
+                rev.reverbLevel = -1800
+                rev.reverbDelay = 18
+                rev.diffusion = 850
+                rev.density = 900
+                if (!rev.enabled) rev.enabled = true
+                roomOk = true
+            } else {
+                if (rev.enabled) rev.enabled = false
+            }
+        } catch (_: Throwable) {
+            try { cinemaReverb?.release() } catch (_: Throwable) {}
+            cinemaReverb = null
+        }
+
+        // 5. Tight Sub-Bass Harmonic Support
+        try {
+            if (bassBoost == null) bassBoost = BassBoost(100, targetSession)
             val bass = bassBoost!!
             if (!bass.enabled) bass.enabled = true
             if (bass.strengthSupported) {
-                val b = ((customBass / 1000f) * 650f).toInt().coerceIn(0, 650).toShort()
+                val b = ((customBass.coerceIn(0, 1000) / 1000f) * 800f).toInt().coerceIn(0, 800).toShort()
                 bass.setStrength(b)
             }
             bassOk = true
@@ -199,11 +274,13 @@ class JM21AtmosService : Service() {
         val activeList = listOfNotNull(
             if (dpOk) "DP10" else if (eqOk) "EQ" else null,
             if (virtOk) "360" else null,
-            if (bassOk) "Bass" else null
+            if (roomOk) "Stage" else null,
+            if (bassOk) "Sub" else null
         ).joinToString("+")
 
+        val sessionTag = if (targetSession > 0) "S$targetSession" else "Global"
         statusMessage = if (activeList.isNotEmpty()) {
-            "${displayName(currentMode)} [$activeList] Active"
+            "${displayName(currentMode)} [$activeList • $sessionTag]"
         } else {
             "${displayName(currentMode)} Active (Turn off FiiO EQ/DVC)"
         }
@@ -221,19 +298,26 @@ class JM21AtmosService : Service() {
         try { dynamicsProcessing?.enabled = false } catch (_: Throwable) {}
         try { equalizer?.enabled = false } catch (_: Throwable) {}
         try { virtualizer?.enabled = false } catch (_: Throwable) {}
+        try { cinemaReverb?.enabled = false } catch (_: Throwable) {}
         try { bassBoost?.enabled = false } catch (_: Throwable) {}
+
         try { dynamicsProcessing?.release() } catch (_: Throwable) {}
         try { equalizer?.release() } catch (_: Throwable) {}
         try { virtualizer?.release() } catch (_: Throwable) {}
+        try { cinemaReverb?.release() } catch (_: Throwable) {}
         try { bassBoost?.release() } catch (_: Throwable) {}
+
         dynamicsProcessing = null
         equalizer = null
         virtualizer = null
+        cinemaReverb = null
         bassBoost = null
+        boundSessionId = -1
     }
 
     override fun onDestroy() {
         keepAliveHandler.removeCallbacks(keepAliveRunnable)
+        try { unregisterReceiver(sessionReceiver) } catch (_: Throwable) {}
         releaseAll()
         if (wakeLock?.isHeld == true) {
             try { wakeLock?.release() } catch (_: Throwable) {}
@@ -257,12 +341,14 @@ class JM21AtmosService : Service() {
 
     private fun buildNotification(): Notification {
         val openIntent = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java),
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("${displayName(currentMode)} • JM21 Studio DSP")
-            .setContentText("Android 13 10-Band 360 Spatial Engine active on FiiO JM21")
+            .setContentText("Clean 10-Band 360 Cinema Engine active on FiiO JM21")
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentIntent(openIntent)
             .setOngoing(true)
